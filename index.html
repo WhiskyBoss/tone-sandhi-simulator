@@ -1,0 +1,213 @@
+<!DOCTYPE html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>聲調變調模擬器 Tone Sandhi Simulator</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;background:#14101d;color:#f2edff;line-height:1.55}
+header{padding:22px 16px 8px;max-width:980px;margin:auto}h1{margin:0;font-size:clamp(24px,5vw,38px)}h1 span{color:#ffb454}
+.sub{color:#c9bfe3}.wrap{max-width:980px;margin:auto;padding:12px 16px 40px;display:grid;gap:14px}
+.card{background:#211a33;border:1px solid #3a2f57;border-radius:16px;padding:16px}
+label{font-size:13px;color:#c9bfe3;display:block;margin:8px 0 4px}select,input,textarea{width:100%;padding:10px;border-radius:10px;border:1px solid #4a3d70;background:#171226;color:#fff;font-size:16px}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:10px}@media(max-width:640px){.row{grid-template-columns:1fr}}
+button{background:#ffb454;color:#241300;border:0;border-radius:999px;padding:10px 18px;font-weight:700;cursor:pointer;margin:6px 6px 0 0}
+button.ghost{background:#332a4d;color:#fff}.chips{display:flex;flex-wrap:wrap;gap:8px}
+.syl{flex:1;min-width:76px;text-align:center;background:#171226;border:1px solid #4a3d70;border-radius:14px;padding:10px 4px}
+.syl b{font-size:24px;display:block}.syl .from{color:#9d8fc4;text-decoration:line-through}.syl .to{color:#ffb454;font-size:22px;font-weight:800}
+.syl.changed{border-color:#ffb454}.arrow{align-self:center;color:#9d8fc4}
+canvas{width:100%;height:220px;background:#171226;border-radius:12px}ol{margin:6px 0;padding-left:22px}.note{font-size:13px;color:#c9bfe3}
+footer{max-width:980px;margin:auto;padding:0 16px 30px;color:#9d8fc4;font-size:13px}code{color:#ffd28a}
+</style></head><body>
+<header><h1>聲調變調<span>模擬器</span></h1><p class="sub">Tone Sandhi Simulator — 華語三聲變調、一／不變調與台語連讀變調的規則引擎。韻律域（括號分組）如何改變結果，一看便知。</p></header>
+<div class="wrap">
+<section class="card"><h2>1. 選擇語言與範例</h2>
+<div class="row"><div><label>語言</label><select id="lang"><option value="mandarin">華語（普通話）</option><option value="taiwanese">台語（閩南語，簡化規則）</option></select></div>
+<div><label>預設詞組</label><select id="preset"></select></div></div>
+<label>音節標籤（以空格分隔，可留空）</label><input id="labels" value="你 好">
+<label>底層聲調與韻律域分組 — 數字為聲調，括號表示韻律域，空格分隔詞（台語以空格分詞、每詞末字不變）</label>
+<input id="tones" value="(3 3)">
+<label>特殊字標記（華語，可選：以空格分隔，填 yi／bu／-，對應每個音節）</label><input id="special" value="- -">
+<button id="run">套用變調規則</button><button id="play" class="ghost">▶ 播放音高輪廓（WebAudio 合成示意）</button>
+<p class="note">試試：<code>(3 3) 3</code>（展覽館式，左分支）對比 <code>3 (3 3)</code>（紙老虎式，右分支）——同樣三個三聲，結果不同。這正是韻律域劃分與規則排序的交互作用。</p></section>
+<section class="card"><h2>2. 變調結果</h2><div class="chips" id="result"></div><p id="summary"></p>
+<h3>規則套用軌跡（由內而外）</h3><ol id="trace"></ol></section>
+<section class="card"><h2>3. 音高輪廓（趙元任五度標記示意）</h2><canvas id="cv" width="900" height="220"></canvas>
+<p class="note">華語：1=55、2=35、3=214、半三聲=21、4=51、輕聲=中低短促。台語以相對調值示意（教學模型，非特定腔調實測）。</p></section>
+<section class="card"><h2>規則說明</h2><div id="rules" class="note"></div></section>
+</div>
+<footer>免責聲明：本網站為非營利教育用途之教學模型。台語連讀變調採簡化規則（未涵蓋各腔調差異、入聲韻尾、輕聲與詞彙例外），華語亦簡化了語速、焦點與方言差異；實際發音請以母語者與權威辭典為準。</footer>
+<script>
+"use strict";
+/* ---------- Mandarin engine ---------- */
+// Parse "(3 3) 3" into tree; leaves {tone,idx}
+function parseTree(str){
+  var toks=String(str).replace(/([()])/g," $1 ").trim().split(/\s+/).filter(Boolean),pos=0,leaf=0;
+  function parseSeq(stop){
+    var kids=[];
+    while(pos<toks.length){
+      var t=toks[pos];
+      if(t===")"){ if(stop){pos++;} break; }
+      if(t==="("){ pos++; kids.push(parseSeq(true)); }
+      else{ var n=parseInt(t,10); if(isNaN(n)) throw new Error("無法解析："+t);
+        kids.push({tone:n,idx:leaf++}); pos++; }
+    }
+    return {kids:kids};
+  }
+  var root=parseSeq(false);
+  if(leaf===0) throw new Error("請輸入至少一個聲調數字");
+  return root;
+}
+function flatten(node,out){ out=out||[];
+  if(node.tone!==undefined){out.push(node);return out;}
+  node.kids.forEach(function(k){flatten(k,out);}); return out; }
+/* Recursive domain sandhi: inner domains first, then within this domain
+   scan left->right: a 3 immediately before a 3 becomes 2.
+   (3 3)3 : inner 2 3, outer sees 2 3 3 -> 2 2 3
+   3(3 3) : inner 2 3, outer sees 3 2 3 -> unchanged          */
+function sandhiNode(node,surf,trace,depth){
+  if(node.tone!==undefined) return;
+  node.kids.forEach(function(k){sandhiNode(k,surf,trace,depth+1);});
+  var leaves=flatten(node);
+  for(var i=0;i<leaves.length-1;i++){
+    var a=leaves[i],b=leaves[i+1];
+    if(surf[a.idx]===3&&surf[b.idx]===3){
+      surf[a.idx]=2;
+      trace.push("韻律域深度 "+depth+"：第 "+(a.idx+1)+" 音節三聲在三聲前 → 二聲（3+3→2+3）");
+    }
+  }
+}
+function mandarinSandhi(tonesStr,special){
+  var root=parseTree(tonesStr),leaves=flatten(root);
+  var underlying=leaves.map(function(l){return l.tone;});
+  var surf=underlying.slice(),trace=[];
+  special=special||[];
+  // Lexical rules first (一/不), ordered before phrasal 3-3.
+  for(var i=0;i<surf.length-1;i++){
+    var nxt=underlying[i+1];
+    if(special[i]==="yi"){ var t=(nxt===4)?2:4;
+      trace.push("詞彙規則：一 在"+(nxt===4?"四聲":"非四聲")+"前 → "+t+" 聲"); surf[i]=t; }
+    if(special[i]==="bu"&&nxt===4){ trace.push("詞彙規則：不 在四聲前 → 二聲"); surf[i]=2; }
+  }
+  sandhiNode(root,surf,trace,0);
+  // Half-third: remaining 3 not phrase-final -> 21 (encoded 3.5)
+  var phonetic=surf.slice();
+  for(var j=0;j<surf.length;j++){
+    if(surf[j]===3&&j<surf.length-1){ phonetic[j]=3.5;
+      trace.push("半三聲：第 "+(j+1)+" 音節三聲非末位 → 只降不升（21）"); }
+  }
+  if(!trace.length) trace.push("無規則觸發，表層聲調與底層相同。");
+  return {underlying:underlying,surface:surf,phonetic:phonetic,trace:trace};
+}
+/* ---------- Taiwanese (simplified chain shift) ---------- */
+var TW_SHIFT={1:7,7:3,3:2,2:1,5:7,4:8,8:4}; // non-final; 5->7 variant (some 5->3)
+function taiwaneseWord(tones){ // one prosodic word: all but last shift
+  return tones.map(function(t,i){ return i===tones.length-1?t:(TW_SHIFT[t]!==undefined?TW_SHIFT[t]:t); });
+}
+function taiwaneseSandhi(str){ // words separated by spaces, tones within word by '-' or contiguous digits e.g. "5-5 1-7"
+  var words=String(str).trim().split(/\s+/).filter(Boolean).map(function(w){
+    return w.replace(/[()]/g,"").split("-").join("").split("").map(function(c){return parseInt(c,10);})
+      .filter(function(n){return !isNaN(n);});
+  });
+  if(!words.length||!words[0].length) throw new Error("請輸入台語聲調，如 5-5");
+  var underlying=[],surface=[],trace=[];
+  words.forEach(function(w,wi){
+    var s=taiwaneseWord(w);
+    w.forEach(function(t,i){ underlying.push(t); surface.push(s[i]);
+      if(s[i]!==t) trace.push("詞 "+(wi+1)+" 第 "+(i+1)+" 音節非末位："+t+" → "+s[i]+"（連讀變調鏈）");
+      else if(i===w.length-1) trace.push("詞 "+(wi+1)+" 末音節保持本調 "+t);
+    });
+  });
+  return {underlying:underlying,surface:surface,phonetic:surface.slice(),trace:trace,words:words};
+}
+/* Chao pitch contours (5-point scale), for drawing + audio */
+var CONTOUR={1:[5,5],2:[3,5],3:[2,1,4],"3.5":[2,1],4:[5,1],0:[3,2.5],
+  5:[2.4,4.6],7:[3.3,3.3],8:[4.4,4.4]}; // TW 5/7/8 relative (teaching approx); TW 1-4 reuse shapes approx
+var TW_CONTOUR={1:[4.4,4.4],2:[5,1.5],3:[3,1],4:[3.2,3],5:[2.4,4.6],7:[3.3,3.3],8:[4.4,4.2]};
+function contourFor(tone,lang){
+  if(lang==="taiwanese") return TW_CONTOUR[tone]||[3,3];
+  return CONTOUR[tone]||[3,3];
+}
+var PRESETS={
+ mandarin:[
+  {name:"你好 (3 3)",labels:"你 好",tones:"(3 3)",special:"- -"},
+  {name:"展覽館 (3 3) 3 左分支",labels:"展 覽 館",tones:"(3 3) 3",special:"- - -"},
+  {name:"紙老虎 3 (3 3) 右分支",labels:"紙 老 虎",tones:"3 (3 3)",special:"- - -"},
+  {name:"我很好 3 3 3（平坦）",labels:"我 很 好",tones:"3 3 3",special:"- - -"},
+  {name:"一起 yi+3 / 一定 yi+4",labels:"一 起",tones:"1 3",special:"yi -"},
+  {name:"不去 bu+4",labels:"不 去",tones:"4 4",special:"bu -"},
+  {name:"小雨傘 (3 3) 3",labels:"小 雨 傘",tones:"(3 3) 3",special:"- - -"}],
+ taiwanese:[
+  {name:"台灣 Tâi-uân 5-5",labels:"台 灣",tones:"5-5",special:""},
+  {name:"食飯 tsia̍h-pn̄g 8-7",labels:"食 飯",tones:"8-7",special:""},
+  {name:"好天氣 2-1-3",labels:"好 天 氣",tones:"2-1-3",special:""},
+  {name:"兩詞：台灣 好 5-5 2",labels:"台 灣 好",tones:"5-5 2",special:""},
+  {name:"市場 tshī-tiûnn 7-5",labels:"市 場",tones:"7-5",special:""}]
+};
+var $=function(id){return document.getElementById(id);};
+var lastResult=null;
+function fillPresets(){
+  var lang=$("lang").value;$("preset").innerHTML="";
+  PRESETS[lang].forEach(function(p,i){var o=document.createElement("option");o.value=i;o.textContent=p.name;$("preset").appendChild(o);});
+  applyPreset();
+  $("rules").innerHTML=lang==="mandarin"
+   ?"華語：①詞彙規則先行（一：四聲前讀二聲、其餘讀四聲；不：四聲前讀二聲）→ ②韻律域內由內而外套用 3+3→2+3 → ③非末位三聲讀半三聲（21）。分組不同，結果不同。"
+   :"台語（簡化）：每個韻律詞中，末音節保持本調，其餘音節依變調鏈改變：1→7、7→3、3→2、2→1、5→7、4→8、8→4。此為教學簡化，未涵蓋腔調差異（如 5→3 的地區變體）、入聲韻尾與輕聲。";
+}
+function applyPreset(){
+  var p=PRESETS[$("lang").value][+$("preset").value||0]; if(!p)return;
+  $("labels").value=p.labels;$("tones").value=p.tones;$("special").value=p.special;run();
+}
+function run(){
+  var lang=$("lang").value,res;
+  try{
+    res=lang==="mandarin"
+      ?mandarinSandhi($("tones").value,$("special").value.trim().split(/\s+/))
+      :taiwaneseSandhi($("tones").value);
+  }catch(e){ $("summary").textContent="⚠ "+e.message; return; }
+  lastResult=res;
+  var labels=$("labels").value.trim().split(/\s+/).filter(Boolean);
+  $("result").innerHTML=res.surface.map(function(s,i){
+    var ph=res.phonetic[i],disp=ph===3.5?"半三聲":s+" 聲";
+    return '<div class="syl'+(s!==res.underlying[i]||ph===3.5?" changed":"")+'"><b>'+(labels[i]||("音節"+(i+1)))+
+      '</b><span class="from">'+res.underlying[i]+' 聲</span> → <span class="to">'+disp+'</span></div>';
+  }).join('<div class="arrow">›</div>');
+  $("summary").textContent="底層 ["+res.underlying.join(" ")+"] → 表層 ["+res.surface.join(" ")+"]";
+  $("trace").innerHTML=res.trace.map(function(t){return "<li>"+t+"</li>";}).join("");
+  draw(lang,res);
+}
+function draw(lang,res){
+  var cv=$("cv");if(!cv||!cv.getContext)return;var ctx=cv.getContext("2d");if(!ctx)return;
+  var W=cv.width,H=cv.height;ctx.clearRect(0,0,W,H);
+  ctx.strokeStyle="#3a2f57";ctx.fillStyle="#9d8fc4";ctx.font="13px sans-serif";
+  for(var g=1;g<=5;g++){var y=H-30-(g-1)*(H-60)/4;ctx.beginPath();ctx.moveTo(40,y);ctx.lineTo(W-10,y);ctx.stroke();ctx.fillText(g,18,y+4);}
+  var n=res.phonetic.length,seg=(W-70)/n;
+  res.phonetic.forEach(function(t,i){
+    var c=contourFor(t,lang);ctx.strokeStyle="#ffb454";ctx.lineWidth=3;ctx.beginPath();
+    c.forEach(function(v,k){var x=50+i*seg+seg*(0.12+0.76*k/Math.max(1,c.length-1));
+      var y=H-30-(v-1)*(H-60)/4;k?ctx.lineTo(x,y):ctx.moveTo(x,y);});
+    ctx.stroke();ctx.lineWidth=1;ctx.fillStyle="#f2edff";
+    ctx.fillText(t===3.5?"21":String(t),50+i*seg+seg/2-4,H-8);
+  });
+}
+var audioCtx=null;
+function play(){
+  if(!lastResult)return;
+  var AC=window.AudioContext||window.webkitAudioContext; if(!AC)return;
+  audioCtx=audioCtx||new AC();var lang=$("lang").value,t0=audioCtx.currentTime+0.05;
+  lastResult.phonetic.forEach(function(t,i){
+    var c=contourFor(t,lang),o=audioCtx.createOscillator(),g=audioCtx.createGain();
+    o.type="sine";var start=t0+i*0.45;
+    c.forEach(function(v,k){var f=110*Math.pow(2,(v-1)*2.2/12);
+      var tt=start+0.38*k/Math.max(1,c.length-1);
+      if(k===0)o.frequency.setValueAtTime(f,tt);else o.frequency.linearRampToValueAtTime(f,tt);});
+    g.gain.setValueAtTime(0.0001,start);g.gain.exponentialRampToValueAtTime(0.22,start+0.04);
+    g.gain.exponentialRampToValueAtTime(0.0001,start+0.42);
+    o.connect(g);g.connect(audioCtx.destination);o.start(start);o.stop(start+0.45);
+  });
+}
+$("lang").addEventListener("change",fillPresets);
+$("preset").addEventListener("change",applyPreset);
+$("run").addEventListener("click",run);
+$("play").addEventListener("click",play);
+fillPresets();
+window.__app={parseTree:parseTree,mandarinSandhi:mandarinSandhi,taiwaneseSandhi:taiwaneseSandhi,
+  taiwaneseWord:taiwaneseWord,contourFor:contourFor,TW_SHIFT:TW_SHIFT,PRESETS:PRESETS,
+  getLast:function(){return lastResult;}};
+</script></body></html>
